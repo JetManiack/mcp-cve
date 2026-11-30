@@ -37,6 +37,11 @@ func Open(dsn string) (*gorm.DB, error) {
 			&CVEWatch{},
 			&CVEWatchHit{},
 			&SyncState{},
+			&Advisory{},
+			&AdvisoryAlias{},
+			&KnownExploited{},
+			&EPSSScore{},
+			&SourceState{},
 		); err != nil {
 			return fmt.Errorf("automigrate: %w", err)
 		}

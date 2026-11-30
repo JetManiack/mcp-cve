@@ -40,7 +40,7 @@ func (s *Syncer) RunInitialLoad(ctx context.Context) error {
 		return err
 	}
 	if state.LastFullSync != nil {
-		slog.Info("skipping initial load: full sync already completed", "last", *state.LastFullSync)
+		slog.Debug("skipping initial load: full sync already completed", "last", *state.LastFullSync)
 		return nil
 	}
 
@@ -236,6 +236,8 @@ func (s *Syncer) matchWatches(ctx context.Context, cve *storage.CVE, watches []s
 	}
 	cpeVPs := cpeVendorProducts(cve.CPEs)
 	notified := make(map[string]bool)
+	var related []string
+	resolved := false
 
 	for _, watch := range watches {
 		// Skip CVEs published before the watch was created — they are
@@ -254,11 +256,21 @@ func (s *Syncer) matchWatches(ctx context.Context, cve *storage.CVE, watches []s
 		if !matched {
 			continue
 		}
-		if err := storage.RecordWatchHit(s.db, watch.ID, cve.ID); err != nil {
+		if !resolved {
+			// An OSV advisory may already have produced a hit for this issue
+			// under its own ID (GHSA-…); don't report it twice.
+			resolved = true
+			var err error
+			if related, err = storage.RelatedIDs(s.db, cve.ID); err != nil {
+				slog.Warn("resolving CVE aliases failed", "cve_id", cve.ID, "error", err)
+			}
+		}
+		created, err := storage.RecordWatchHitDedup(s.db, watch.ID, cve.ID, "nvd", related)
+		if err != nil {
 			slog.Warn("failed to record watch hit", "watch_id", watch.ID, "cve_id", cve.ID, "error", err)
 			continue
 		}
-		if s.notifier != nil && !notified[watch.ActorID] {
+		if created && s.notifier != nil && !notified[watch.ActorID] {
 			notified[watch.ActorID] = true
 			s.notifier(ctx, watch.ActorID)
 		}

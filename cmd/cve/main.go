@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -18,11 +19,14 @@ import (
 	"github.com/urfave/cli/v3"
 	"gorm.io/gorm"
 
+	"github.com/JetManiack/mcp-cve/internal/epss"
 	"github.com/JetManiack/mcp-cve/internal/frontend"
 	"github.com/JetManiack/mcp-cve/internal/health"
 	"github.com/JetManiack/mcp-cve/internal/humanauth"
+	"github.com/JetManiack/mcp-cve/internal/kev"
 	"github.com/JetManiack/mcp-cve/internal/mcpserver"
 	"github.com/JetManiack/mcp-cve/internal/nvd"
+	"github.com/JetManiack/mcp-cve/internal/osv"
 	"github.com/JetManiack/mcp-cve/internal/restapi"
 	"github.com/JetManiack/mcp-cve/internal/storage"
 	cvetools "github.com/JetManiack/mcp-cve/internal/tools/cve"
@@ -32,6 +36,7 @@ var version = "dev"
 
 const historyPruneInterval = time.Hour
 const syncInterval = time.Hour
+const kevInterval = 6 * time.Hour
 
 func newRootCommand() *cli.Command {
 	return &cli.Command{
@@ -59,6 +64,30 @@ func newRootCommand() *cli.Command {
 				Name:    "history-retention",
 				Usage:   "delete tool-call history older than this (e.g. 720h); zero keeps everything",
 				Sources: cli.EnvVars("HISTORY_RETENTION"),
+			},
+			&cli.StringFlag{
+				Name:    "osv-ecosystems",
+				Value:   "PyPI,Go,npm,crates.io",
+				Usage:   "comma-separated OSV ecosystems to sync (names as in OSV, e.g. PyPI,Go,npm,crates.io,Maven); \"none\" disables OSV",
+				Sources: cli.EnvVars("OSV_ECOSYSTEMS"),
+			},
+			&cli.IntFlag{
+				Name:    "osv-concurrency",
+				Value:   8,
+				Usage:   "parallel OSV record downloads",
+				Sources: cli.EnvVars("OSV_CONCURRENCY"),
+			},
+			&cli.BoolFlag{
+				Name:    "kev",
+				Value:   true,
+				Usage:   "sync the CISA Known Exploited Vulnerabilities catalog",
+				Sources: cli.EnvVars("KEV_ENABLED"),
+			},
+			&cli.BoolFlag{
+				Name:    "epss",
+				Value:   true,
+				Usage:   "look up FIRST EPSS scores for returned CVEs (cached for a day)",
+				Sources: cli.EnvVars("EPSS_ENABLED"),
 			},
 			&cli.BoolFlag{
 				Name:  "auth-stub",
@@ -162,8 +191,12 @@ func buildAppHandler(ctx context.Context, cmd *cli.Command, db *gorm.DB) (http.H
 		OIDCReady:       true,
 	}
 
+	var epssClient *epss.Client
+	if cmd.Bool("epss") {
+		epssClient = epss.NewClient(db)
+	}
 	mcpSrv := mcpserver.New(db, []mcpserver.ToolRegistrar{
-		cvetools.NewRegistrar(),
+		cvetools.NewRegistrar(epssClient),
 	})
 
 	r := chi.NewRouter()
@@ -200,6 +233,7 @@ func serveReady(ctx context.Context, cmd *cli.Command, db *gorm.DB) error {
 
 	go pruneHistoryUntilDone(ctx, db, cmd.Duration("history-retention"))
 	go runSyncLoop(ctx, db, cmd.String("nvd-api-key"), mcpSrv)
+	startSourceLoops(ctx, cmd, db, mcpSrv)
 
 	server := newServer(cmd.String("listen-addr"), appHandler)
 	serveErr := make(chan error, 1)
@@ -278,6 +312,7 @@ func serveDegradedUntilReady(ctx context.Context, cmd *cli.Command, dsn string, 
 			mu.Unlock()
 			go pruneHistoryUntilDone(ctx, db, cmd.Duration("history-retention"))
 			go runSyncLoop(ctx, db, cmd.String("nvd-api-key"), mcpSrv)
+			startSourceLoops(ctx, cmd, db, mcpSrv)
 			slog.Info("database became available; now serving normally")
 		}
 	}
@@ -332,6 +367,15 @@ func runSyncLoop(ctx context.Context, db *gorm.DB, apiKey string, mcpSrv *mcpser
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// A failed initial load is retried (it resumes from its
+			// checkpoint); incremental sync is a no-op until it completes.
+			if err := syncer.RunInitialLoad(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				slog.Error("NVD initial load failed", "error", err)
+				continue
+			}
 			if err := syncer.RunIncrementalSync(ctx); err != nil {
 				if ctx.Err() != nil {
 					return
@@ -379,5 +423,47 @@ func main() {
 	if err := newRootCommand().Run(ctx, os.Args); err != nil {
 		slog.Error("server exited with error", "error", err)
 		os.Exit(1)
+	}
+}
+
+// startSourceLoops starts the OSV and KEV sync loops that are enabled.
+func startSourceLoops(ctx context.Context, cmd *cli.Command, db *gorm.DB, mcpSrv *mcpserver.MCPServer) {
+	var notifier osv.WatchNotifier
+	if mcpSrv != nil {
+		notifier = mcpSrv.NotifyWatchHit
+	}
+	if ecosystems := parseEcosystems(cmd.String("osv-ecosystems")); len(ecosystems) > 0 {
+		syncer := osv.NewSyncer(db, osv.NewClient(), ecosystems, int(cmd.Int("osv-concurrency")), notifier)
+		go runEvery(ctx, "OSV sync", syncInterval, syncer.RunOnce)
+	}
+	if cmd.Bool("kev") {
+		go runEvery(ctx, "KEV sync", kevInterval, kev.NewSyncer(db).RunOnce)
+	}
+}
+
+// parseEcosystems splits a comma-separated list; "none" or empty disables.
+func parseEcosystems(value string) []string {
+	var out []string
+	for _, e := range strings.Split(value, ",") {
+		e = strings.TrimSpace(e)
+		if e == "" || strings.EqualFold(e, "none") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// runEvery runs fn now and then every interval until ctx is done.
+func runEvery(ctx context.Context, name string, interval time.Duration, fn func(context.Context) error) {
+	for {
+		if err := fn(ctx); err != nil && ctx.Err() == nil {
+			slog.Error(name+" failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+		}
 	}
 }

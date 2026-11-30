@@ -16,9 +16,11 @@ type CVEFilter struct {
 	Query    string // keyword search in Description
 	Severity string // exact match: CRITICAL HIGH MEDIUM LOW NONE
 	Vendor   string // substring match in CPEs
-	Since    *time.Time
-	Limit    int
-	Cursor   string // ID of the last row of the previous page
+	// KnownExploited keeps only CVEs in the CISA KEV catalog.
+	KnownExploited bool
+	Since          *time.Time
+	Limit          int
+	Cursor         string // ID of the last row of the previous page
 }
 
 // UpsertCVE inserts or updates one CVE row. Called by the NVD syncer.
@@ -70,6 +72,9 @@ func SearchCVEs(db *gorm.DB, f CVEFilter) ([]CVE, string, error) {
 	}
 	if f.Since != nil {
 		q = q.Where("published >= ?", *f.Since)
+	}
+	if f.KnownExploited {
+		q = q.Where("id IN (SELECT cve_id FROM known_exploiteds)")
 	}
 
 	if f.Cursor != "" {

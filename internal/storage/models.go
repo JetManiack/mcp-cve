@@ -88,10 +88,15 @@ type CVEWatch struct {
 
 // CVEWatchHit records one CVE that matched a watch. SeenAt is nil until the
 // actor calls get_watch_hits with mark_seen=true.
+//
+// CVEID holds the vulnerability identifier that matched: a CVE ID for NVD
+// matches, or an OSV ID (GHSA-…, PYSEC-…, GO-…) for advisory matches. Source
+// says which ("nvd" or "osv"); an empty Source predates OSV and means "nvd".
 type CVEWatchHit struct {
 	ID        string     `gorm:"type:char(36);primaryKey" json:"id"`
 	WatchID   string     `gorm:"type:char(36);not null;index" json:"watch_id"`
-	CVEID     string     `gorm:"type:varchar(20);not null;index" json:"cve_id"`
+	CVEID     string     `gorm:"type:varchar(64);not null;index" json:"cve_id"`
+	Source    string     `gorm:"type:varchar(8);not null;default:''" json:"source,omitempty"`
 	SeenAt    *time.Time `json:"seen_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
 }
@@ -106,6 +111,74 @@ type SyncState struct {
 	// FullLoadProgress holds the NVD startIndex of the next page to fetch
 	// during an in-progress initial load. Zero means not started or completed.
 	// Persisted after each page so the load can resume after a pod restart.
-	FullLoadProgress int `gorm:"column:full_load_progress" json:"full_load_progress"`
+	FullLoadProgress int       `gorm:"column:full_load_progress" json:"full_load_progress"`
 	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// Advisory is one OSV vulnerability record (GHSA, PYSEC, GO, RUSTSEC …). It
+// covers advisories that NVD does not have yet, and package-level affected
+// ranges that NVD CPEs do not express.
+type Advisory struct {
+	ID string `gorm:"type:varchar(64);primaryKey" json:"id"`
+	// Aliases is a space-separated list of other IDs for the same issue
+	// (CVE-…, GHSA-…); see AdvisoryAlias for indexed lookups.
+	Aliases    string     `gorm:"type:text" json:"aliases"`
+	Summary    string     `gorm:"type:text" json:"summary"`
+	Details    string     `gorm:"type:text" json:"details"`
+	Published  time.Time  `gorm:"index" json:"published"`
+	Modified   time.Time  `gorm:"index" json:"modified"`
+	Withdrawn  *time.Time `json:"withdrawn,omitempty"`
+	Severity   string     `gorm:"type:varchar(10);index" json:"severity"`
+	CVSSVector string     `gorm:"type:varchar(255)" json:"cvss_vector,omitempty"`
+	// Packages is a space-separated, lowercased list of "ecosystem/name"
+	// strings for substring search and watch matching.
+	Packages     string    `gorm:"type:text" json:"packages"`
+	AffectedJSON string    `gorm:"type:text" json:"-"`
+	RefsJSON     string    `gorm:"type:text" json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// AdvisoryAlias maps an advisory to each of its aliases (and to itself), so
+// CVE ↔ advisory lookups and hit deduplication are indexed.
+type AdvisoryAlias struct {
+	AdvisoryID string `gorm:"type:varchar(64);primaryKey"`
+	Alias      string `gorm:"type:varchar(64);primaryKey;index"`
+}
+
+// KnownExploited is one CISA Known Exploited Vulnerabilities catalog entry.
+type KnownExploited struct {
+	CVEID            string    `gorm:"column:cve_id;type:varchar(20);primaryKey" json:"cve_id"`
+	VendorProject    string    `gorm:"type:varchar(255)" json:"vendor_project"`
+	Product          string    `gorm:"type:varchar(255)" json:"product"`
+	Name             string    `gorm:"type:text" json:"name"`
+	DateAdded        string    `gorm:"type:varchar(10)" json:"date_added"`
+	DueDate          string    `gorm:"type:varchar(10)" json:"due_date"`
+	Ransomware       string    `gorm:"type:varchar(16)" json:"known_ransomware_use"`
+	ShortDescription string    `gorm:"type:text" json:"short_description"`
+	RequiredAction   string    `gorm:"type:text" json:"required_action"`
+	UpdatedAt        time.Time `json:"-"`
+}
+
+// EPSSScore caches a FIRST EPSS score for one CVE.
+type EPSSScore struct {
+	CVEID      string    `gorm:"column:cve_id;type:varchar(20);primaryKey" json:"cve_id"`
+	Score      float64   `json:"epss"`
+	Percentile float64   `json:"percentile"`
+	Date       string    `gorm:"type:varchar(10)" json:"date"`
+	FetchedAt  time.Time `json:"-"`
+}
+
+// SourceState tracks synchronisation of one non-NVD source, e.g. "osv:PyPI"
+// or "kev". Cursor is source-specific (for OSV, the RFC 3339 modified time of
+// the last ingested record) and is persisted as work progresses, so a restart
+// resumes instead of reloading.
+type SourceState struct {
+	Source      string     `gorm:"type:varchar(64);primaryKey" json:"source"`
+	Cursor      string     `gorm:"type:varchar(64)" json:"cursor"`
+	Items       int        `json:"items"`
+	LastRun     *time.Time `json:"last_run,omitempty"`
+	LastSuccess *time.Time `json:"last_success,omitempty"`
+	LastError   string     `gorm:"type:text" json:"last_error,omitempty"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
