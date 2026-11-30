@@ -20,7 +20,7 @@ type searchAdvisoriesInput struct {
 	Query          string `json:"query,omitempty" jsonschema:"Keyword in the advisory summary or details"`
 	Severity       string `json:"severity,omitempty" jsonschema:"CRITICAL HIGH MEDIUM LOW (GitHub advisories only)"`
 	Since          string `json:"since,omitempty" jsonschema:"Only advisories published on or after this date (YYYY-MM-DD or RFC 3339)"`
-	AffectsVersion string `json:"affects_version,omitempty" jsonschema:"Only advisories whose affected ranges include this version of the package; requires package"`
+	AffectsVersion string `json:"affects_version,omitempty" jsonschema:"Only advisories whose affected ranges include this version of the package (or that cannot be evaluated); requires package. total counts the returned matches; follow next_cursor for more"`
 	Limit          int    `json:"limit,omitempty" jsonschema:"Max results (default 20 max 100)"`
 	Cursor         string `json:"cursor,omitempty" jsonschema:"Pagination cursor from a previous response"`
 }
@@ -45,23 +45,42 @@ func searchAdvisoriesHandler(db *gorm.DB) mcp.ToolHandlerFor[searchAdvisoriesInp
 			}
 			f.Since = &t
 		}
-		advs, next, err := storage.SearchAdvisories(db, f)
-		if errors.Is(err, storage.ErrUnknownCursor) {
-			return nil, searchAdvisoriesOutput{Error: "unknown cursor"}, nil
+		limit := f.Limit
+		if limit <= 0 || limit > storage.MaxCVEPageSize {
+			limit = storage.DefaultCVEPageSize
 		}
-		if err != nil {
-			return nil, searchAdvisoriesOutput{}, err
-		}
-		out := searchAdvisoriesOutput{Advisories: []*advisoryView{}, NextCursor: next}
-		for i := range advs {
-			if in.AffectsVersion != "" {
-				// The filter applies within the page; next_cursor still pages
-				// the unfiltered result.
-				if affects(advs[i:i+1], watchedProduct(in.Package), in.AffectsVersion) == versions.NotAffected {
+		out := searchAdvisoriesOutput{Advisories: []*advisoryView{}}
+		// With affects_version the filter is applied in Go, so pages are read
+		// until limit matches are collected (or the scan budget is spent);
+		// next_cursor then continues after the last row scanned.
+		const maxPages = 50
+		for page := 0; page < maxPages; page++ {
+			advs, next, err := storage.SearchAdvisories(db, f)
+			if errors.Is(err, storage.ErrUnknownCursor) {
+				return nil, searchAdvisoriesOutput{Error: "unknown cursor"}, nil
+			}
+			if err != nil {
+				return nil, searchAdvisoriesOutput{}, err
+			}
+			out.NextCursor = next
+			for i := range advs {
+				if in.AffectsVersion != "" && affects(advs[i:i+1], watchedProduct(in.Package), in.AffectsVersion) == versions.NotAffected {
 					continue
 				}
+				out.Advisories = append(out.Advisories, viewAdvisory(&advs[i], false))
+				if len(out.Advisories) == limit {
+					// Stop exactly here so the cursor resumes after this row.
+					out.NextCursor = ""
+					if i < len(advs)-1 || next != "" {
+						out.NextCursor = advs[i].ID
+					}
+					break
+				}
 			}
-			out.Advisories = append(out.Advisories, viewAdvisory(&advs[i], false))
+			if in.AffectsVersion == "" || len(out.Advisories) == limit || next == "" {
+				break
+			}
+			f.Cursor = next
 		}
 		out.Total = len(out.Advisories)
 		return nil, out, nil

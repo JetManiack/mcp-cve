@@ -3,6 +3,7 @@ package cve
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -117,5 +118,33 @@ func TestSearchAdvisories(t *testing.T) {
 	_, out, _ = h(context.Background(), &mcp.CallToolRequest{}, searchAdvisoriesInput{AffectsVersion: "1.0"})
 	if out.Error == "" {
 		t.Fatal("affects_version without package accepted")
+	}
+}
+
+func TestSearchAdvisoriesVersionFilterFillsPages(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	now := time.Now()
+	// 30 recent advisories fixed long ago, one old advisory that affects 1.95.
+	for i := 0; i < 30; i++ {
+		if err := storage.UpsertAdvisory(db, advisory(fmt.Sprintf("GHSA-new%d-xxxx-xxxx", i), "", "1.0.0", now.Add(-time.Duration(i)*time.Minute))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := storage.UpsertAdvisory(db, advisory("GHSA-old1-old1-old1", "", "2.0.0", now.Add(-48*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	h := searchAdvisoriesHandler(db)
+	_, out, err := h(context.Background(), &mcp.CallToolRequest{}, searchAdvisoriesInput{Package: "litellm", AffectsVersion: "1.95.0"})
+	if err != nil || out.Total != 1 || out.Advisories[0].ID != "GHSA-old1-old1-old1" || out.NextCursor != "" {
+		t.Fatalf("%+v %v", out, err)
+	}
+	// With limit 1 the cursor resumes right after the match.
+	_, out, _ = h(context.Background(), &mcp.CallToolRequest{}, searchAdvisoriesInput{Package: "litellm", AffectsVersion: "0.5.0", Limit: 2})
+	if out.Total != 2 || out.NextCursor == "" {
+		t.Fatalf("limited: %+v", out)
+	}
+	_, next, _ := h(context.Background(), &mcp.CallToolRequest{}, searchAdvisoriesInput{Package: "litellm", AffectsVersion: "0.5.0", Limit: 2, Cursor: out.NextCursor})
+	if next.Total != 2 || next.Advisories[0].ID == out.Advisories[1].ID {
+		t.Fatalf("next page repeats or is empty: %+v", next)
 	}
 }
